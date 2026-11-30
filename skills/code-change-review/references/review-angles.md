@@ -14,7 +14,7 @@ Language-agnostic, and loaded for every review: these angles apply to almost any
 ## Tier 1: Is it right?
 
 ### Correctness and logic
-- Boundaries: empty, single element, max size, zero, negative, overflow, NaN, unicode and multi-byte strings, time zones, DST, leap days.
+- Boundaries: empty, single element, max size, zero, negative, overflow, NaN, unicode and multi-byte strings, time zones, DST, leap days. In a function that enforces a size limit, check every return arm, including the empty, EOF or zero-length success arm.
 - Off-by-one in loops, slices, ranges and pagination (inclusive versus exclusive).
 - Inverted or incomplete conditionals. Check `&&`/`||` precedence and De Morgan errors.
 - Null, undefined or missing values on every new path, including optional fields from external input.
@@ -34,10 +34,12 @@ Language-agnostic, and loaded for every review: these angles apply to almost any
 ### Error handling and failure modes
 - Swallowed errors (empty catch, ignored return codes, `_ =` discards).
 - Fail-open versus fail-closed: on error, does an auth or permission check deny?
-- Partial failure: if step 2 of 3 fails, is state consistent? Is there cleanup or a rollback?
-- External calls: timeouts set? Retries bounded, with backoff? Are retried operations idempotent?
+- Partial failure: if step 2 of 3 fails, is state consistent? Is there cleanup or a rollback? What did the earlier steps leave behind (a pending grant that blocks all later work)? Does the error path still do what the success path does afterwards (halt the work whose authority the half-done change already withdrew)?
+- Two-phase changes (a record plus the real thing it describes: ACL, file, external API): which is written first, and what does a crash between them leave? Where the real thing enforces and the record only states intent: widen by recording, then applying; narrow by applying the revoke, then recording. Effective state must never exceed the recorded one after a crash, and recovery must be able to finish or undo the change. If anything authorizes from the record itself, make the writes atomic (transaction, compare-and-swap) or name the authoritative side and its recovery.
+- Replay and recovery: code that rebuilds state from a journal, log or events must be at least as strict as the writer that produced each record (its version's rules, within the supported compatibility range). Reject transitions that writer never produces (a removal while dependents remain, a grant without the flags that justify it); legacy and hand-edited data is where this shows.
+- External calls: timeouts set? Retries bounded, with backoff? Are retried operations idempotent? An "already done" check must test actual state, not compare the request with the recorded one, or a half-done state reads as complete.
 - Error messages: useful to the operator, safe for the end user (no stack traces or internals), and right for every case that reaches them. Advice written for one caller ("create the file, then extend it with edits") misleads when a different tool or input lands on the same message.
-- Fallbacks obey the limits they enforce: a refusal, placeholder or truncated result must itself fit the configured cap at the smallest supported setting, or the fallback fails exactly where it was meant to recover.
+- Fallbacks obey the limits they enforce: a refusal, placeholder or truncated result must itself fit the configured cap at the smallest supported setting, or the fallback fails exactly where it was meant to recover. A compact form that drops identifying fields (a call ID) loses its meaning when replayed later.
 - Resource cleanup on *every* path, including error paths (files, sockets, locks, transactions).
 
 ### Concurrency and state
@@ -45,21 +47,22 @@ Language-agnostic, and loaded for every review: these angles apply to almost any
 - Shared mutable state across threads, requests, goroutines or async tasks.
 - Lock ordering (deadlock), locks held across I/O or awaits.
 - Async ordering assumptions: un-awaited promises or tasks, fire-and-forget that loses errors.
-- Caches: invalidation on write, stampede, stale reads after update.
+- Caches: invalidation on write, stampede, stale reads after update, and entries that outlive the permission that allowed them (see "Revocation and derived data", under Security).
 
 ### Blast radius
 - Every caller of a changed signature, behaviour, default or return value. Find them; don't assume.
 - Changed defaults: who relied on the old one?
 - Shared code (utils, base classes, middleware): the change applies to every consumer, not only the one the author had in mind.
-- Sibling implementations: where several implementations take the same input (provider adapters, storage backends, platform ports, parsers for two wire formats), follow the unusual input the change is about (malformed, oversized, empty, an object where a string belongs) through each one. They should reach the same outcome, or the difference should be stated. A rule added in one adapter often leaves another rejecting, or accepting, that input before the new rule runs.
+- Sibling implementations: where several implementations take the same input (provider adapters, storage backends, platform ports, parsers for two wire formats), follow the unusual input the change is about (malformed, oversized, empty, an object where a string belongs) through each one. They should reach the same outcome, or the difference should be stated. A rule added in one adapter often leaves another rejecting, or accepting, that input before the new rule runs. Guards too: when a new path creates or changes a guarded resource, list the other paths that do (add, update, remove, replay or recovery, import; CLI, UI, API) and compare checks: one the older paths make and the new one omits is a finding if it guards an invariant the new path can also violate (a uniqueness check does not apply to a removal). For overlap, containment or uniqueness between two kinds of record, check both creation orders.
 
 ## Tier 2: Is it safe to ship?
 
 ### Security
 - Injection: SQL, shell, LDAP, template, header, log and path, wherever untrusted data meets an interpreter.
 - AuthN/AuthZ: is the check present on *every* new endpoint or action? Object-level authorization, not only "logged in"?
+- Revocation and derived data: once a permission, grant or setting is withdrawn, is anything saved or derived from it (cached tool results, saved output, summaries, replayed history) still used or sent? Check at use time, for every derivative and source type; bind to the item's identity, not its name (remove A, add B under the same name); re-check inside long loops, not only at the start.
 - Trust boundaries: is client-supplied data trusted for prices, roles, IDs or redirects?
-- Secrets: hard-coded keys, secrets in logs, errors or URLs, overly broad tokens.
+- Secrets: hard-coded keys, secrets in logs, errors or URLs, overly broad tokens. Redaction, sanitization or validation applied per chunk, slice, page or frame misses a value split across the boundary.
 - Unsafe deserialization, XXE, SSRF (user-controlled URLs fetched server-side), open redirects.
 - Path traversal on any file path built from input. The command-line arguments and environment of a tool that CI jobs or agents run count as input in two cases. One is when they can carry less-trusted data: a workflow input a PR controls, or a command an agent builds from PR content. The other is when the project enforces an analyser that flags them, such as SonarQube's `pythonsecurity:S8707`; the gate rule in `reporting.md` then ranks the finding. In either case, follow the answer the project already uses: resolve the path and require it to stay under a work folder, or take no path arguments at all. Otherwise, a path argument from a trusted caller is not a finding.
 - Crypto: home-grown schemes, weak algorithms, non-constant-time comparison of secrets, predictable randomness.
@@ -140,7 +143,7 @@ The change can make the existing safety net weaker as well as adding to it. Chec
 ### Documentation
 - README, API docs, changelog and migration notes updated for user-visible changes.
 - Comments and docstrings near edited lines still true.
-- **Every factual claim the change adds or edits is true.** Prose in docs, ADRs, changelogs, runbooks and agent files (`AGENTS.md`, `CLAUDE.md`) states a contract: error and status codes, limits and sizes, file names and paths, config keys, defaults, preconditions, which cases succeed and which fail. List the concrete claims in each changed paragraph and check each one against the code or decision record it describes, at the layer it describes (`verification.md`, "Doc claim checked at the wrong layer"). Treat these docs as part of the code change, not as prose to skim.
+- **Every factual claim the change adds or edits is true.** Prose in docs, ADRs, changelogs, runbooks and agent files (`AGENTS.md`, `CLAUDE.md`) states a contract: error and status codes, limits and sizes, file names and paths, config keys, defaults, preconditions, which cases succeed and which fail. An "always", "never" or "strict" claim must survive the exceptions the code deliberately makes (rounding up to a whole character). List the concrete claims in each changed paragraph and check each one against the code or decision record it describes, at the layer it describes (`verification.md`, "Doc claim checked at the wrong layer"). Treat these docs as part of the code change, not as prose to skim.
 - Recovery, upgrade and migration steps: walk them against the code. Does doing exactly what the doc says reach the promised state? A step that leaves out something the code also reads (rotated archives, a cache, a second config location) leaves the operator stuck while believing they followed the fix.
 - Compatibility and limit claims hold at the boundary, not only in the typical case ("an older build can open it" must survive the largest record this build writes).
-- Statements that must agree do: a changelog entry with its neighbours and the version bump, a summary (`README`, `AGENTS.md`) with the detailed doc, a doc with the ADR it cites. A summary that drops a condition is the version readers act on.
+- Statements that must agree do: a changelog entry with its neighbours and the version bump, a summary (`README`, `AGENTS.md`) with the detailed doc, a doc with the ADR it cites. A summary that drops a condition is the version readers act on. For a fact the change states or edits, grep its term in every doc, not only the docs in the diff, and compare each statement.
